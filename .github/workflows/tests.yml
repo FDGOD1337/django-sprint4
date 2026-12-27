@@ -7,8 +7,38 @@ permissions:
 
 jobs:
   tests:
+    name: ${{ matrix.database }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: SQLite
+            settings: blogicum.settings
+            dependencies: requirements.txt
+            postgres: ''
+          - database: PostgreSQL 16
+            settings: blogicum.postgres
+            dependencies: requirements-postgres.txt
+            postgres: postgres:16-alpine
+    services:
+      postgres:
+        image: ${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: blogicum
+          POSTGRES_PASSWORD: temporary-runner-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d blogicum"
+          --health-interval 3s --health-timeout 5s --health-retries 12
+    env:
+      DJANGO_SETTINGS_MODULE: ${{ matrix.settings }}
+      BLOGICUM_DB_NAME: blogicum
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: temporary-runner-only
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,7 +47,25 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - run: python -m pip install -r requirements.txt
-      - run: python blogicum/manage.py check
-      - run: python blogicum/manage.py makemigrations --check --dry-run
-      - run: python -m pytest
+          cache-dependency-path: 'requirements*.txt'
+      - run: python -m pip install -r "${{ matrix.dependencies }}"
+      - name: Migrate a clean database and load the demo
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          python blogicum/manage.py check
+          python blogicum/manage.py makemigrations --check --dry-run
+          python blogicum/manage.py migrate --noinput
+          python blogicum/manage.py loaddata db.json
+      - name: Compare SQL query counts and run the full Django suite
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          python -m pytest --ds="$DJANGO_SETTINGS_MODULE" -q -s | tee "$RUNNER_TEMP/output.txt"
+          {
+            echo '### Django ORM · ${{ matrix.database }}'
+            echo '```text'
+            grep -Eo '(sqlite|postgresql) .*identical HTML' "$RUNNER_TEMP/output.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

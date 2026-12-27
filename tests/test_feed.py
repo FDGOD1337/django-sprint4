@@ -4,9 +4,12 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from blog import views
 from blog.models import Category, Comment, Location, Post
 
 pytestmark = pytest.mark.django_db
@@ -105,3 +108,30 @@ def test_post_owner_cannot_change_another_users_comment(
     assert comment.text == data['text']
     assert another_user_client.post(delete).status_code == 302
     assert not Comment.objects.filter(pk=comment.pk).exists()
+
+
+@pytest.mark.parametrize('size', [1, 10])
+def test_lazy_vs_joined_feed(client, make_post, size):
+    # The control keeps filtering, ordering, Count and templates unchanged.
+    for i in range(size):
+        post = make_post(i)
+        Comment.objects.create(post=post, author=post.author, text=str(i))
+
+    url = reverse('blog:index')
+    control = views.post_list().select_related(None)
+    with patch.object(views, 'post_list', return_value=control):
+        with CaptureQueriesContext(connection) as lazy:
+            reference = client.get(url)
+
+    with CaptureQueriesContext(connection) as joined:
+        actual = client.get(url)
+
+    assert reference.status_code == actual.status_code == 200
+    assert len(actual.context['page_obj']) == size
+    assert reference.content == actual.content
+    assert len(lazy) == 2 + 3 * size
+    assert len(joined) == 2
+    print(
+        f'{connection.vendor} | posts {size} | lazy {len(lazy)} SQL | '
+        f'select_related {len(joined)} SQL | identical HTML'
+    )
